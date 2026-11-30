@@ -153,6 +153,9 @@ class DriverFeatures(BaseModel):
     _secondary_schema: str | FromEnv | None = PrivateAttr(default=None)
     _secondary_catalog: str | FromEnv | None = PrivateAttr(default=None)
     _secondary_catalog_schema: str | FromEnv | None = PrivateAttr(default=None)
+    #: Arbitrary supported and expected values from GetInfo. The key can be
+    #: specified as a string alias or the actual integer key.
+    supported_info_fields: dict[int | str, str] = Field(default_factory=dict)
     supported_xdbc_fields: list[str] = Field(default_factory=list)
     # Some databases support temporary tables, but they exist in the same
     # namespace as regular tables, so we need to change how we test them.

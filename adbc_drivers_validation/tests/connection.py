@@ -215,6 +215,23 @@ class TestConnection:
         arrow_version = info.get("driver_arrow_version")
         assert arrow_version and arrow_version.startswith("v")
 
+    def test_get_info_values(
+        self,
+        subtests: pytest.Subtests,
+        driver: model.DriverQuirks,
+        conn: adbc_driver_manager.dbapi.Connection,
+    ) -> None:
+        info = conn.adbc_get_info()
+        aliases = {
+            "sql_schema_term": 529,
+            "sql_procedure_term": 530,
+            "sql_catalog_term": 531,
+        }
+        for k, v in driver.features.supported_info_fields.items():
+            k = aliases.get(k, k)
+            with subtests.test(key=k):
+                assert info.get(k) == v
+
     def test_get_objects_catalog(
         self, conn: adbc_driver_manager.dbapi.Connection, driver: model.DriverQuirks
     ) -> None:
