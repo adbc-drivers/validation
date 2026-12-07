@@ -34,7 +34,7 @@ class TxtCase:
 
     @classmethod
     def load(cls, path: str | Path) -> Self:
-        with Path(path).open("r") as source:
+        with Path(path).open("r", encoding="utf-8") as source:
             return cls.loadf(path, source)
 
     @classmethod

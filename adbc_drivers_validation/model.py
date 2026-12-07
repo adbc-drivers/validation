@@ -43,7 +43,7 @@ def query_txtcase(path: Path) -> txtcase.TxtCase | None:
 
 @functools.cache
 def query(path: Path) -> str:
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         return f.read().strip()
 
 
@@ -55,13 +55,13 @@ def query_meta(path: Path) -> dict[str, typing.Any]:
 
 @functools.cache
 def query_schema(path: Path) -> pyarrow.Schema:
-    with path.open("r") as f:
+    with path.open("r", encoding="utf-8") as f:
         return arrowjson.load_schema(f)
 
 
 @functools.cache
 def query_table(path: Path, schema: pyarrow.Schema) -> pyarrow.Table:
-    with path.open("r") as f:
+    with path.open("r", encoding="utf-8") as f:
         return arrowjson.load_table(f, schema)
 
 
@@ -761,7 +761,7 @@ class QuerySet:
             return path
 
         def case_name(path: Path) -> str:
-            return str(remove_all_suffixes(path).relative_to(root))
+            return remove_all_suffixes(path).relative_to(root).as_posix()
 
         files = itertools.chain(
             root.rglob("*.sql"),
