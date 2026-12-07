@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pyarrow
@@ -183,3 +186,39 @@ def test_union_null_lint(
     else:
         with pytest.raises(AssertionError, match="does not test NULL values"):
             query.lint()
+
+
+# Regression test for https://github.com/adbc-drivers/validation/issues/353
+@pytest.mark.parametrize("layout", ["txtcase", "split"])
+def test_load_utf8_query(tmp_path: Path, layout: str) -> None:
+    parts = [
+        ("query", ".sql", "SELECT 'thé' AS été"),
+        (
+            "expected_schema",
+            ".schema.json",
+            '{"format":"+s","children":[{"name":"été","format":"u","flags":["nullable"]}]}',
+        ),
+        ("expected", ".json", '{"été":"thé"}'),
+    ]
+    if layout == "txtcase":
+        contents = "".join(f"// part: {part}\n{value}\n" for part, _, value in parts)
+        (tmp_path / "query.txtcase").write_text(contents, encoding="utf-8")
+    else:
+        for _, extension, value in parts:
+            (tmp_path / f"query{extension}").write_text(value, encoding="utf-8")
+
+    # UTF-8 mode and locale coercion are configured at interpreter startup.
+    env = {**os.environ, "PYTHONUTF8": "0", "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"}
+    script = r"""
+import sys
+from pathlib import Path
+from adbc_drivers_validation.model import QuerySet
+
+query = QuerySet.load(Path(sys.argv[1])).queries["query"].query
+field = "\u00e9t\u00e9"
+value = "th\u00e9"
+assert query.query().strip() == f"SELECT '{value}' AS {field}"
+assert query.expected_schema().names == [field]
+assert query.expected_result().to_pylist() == [{field: value}]
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], env=env, check=True)
