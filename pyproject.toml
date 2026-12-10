@@ -26,7 +26,7 @@ dependencies = [
   "pyarrow>=26.0.1,<27",
   "pydantic>=2.14.4,<3",
   "pytest>=9.2.0,<10",
-  "sqlglot>=30.33.0",
+  "sqlglot>=30.37.0",
   "whenever>=0.11.0,<0.12",
 ]
 
@@ -37,7 +37,7 @@ build-backend = "setuptools.build_meta"
 [dependency-groups]
 dev = [
     "ruff>=0.17.6",
-    "ty>=1.0.0,<2",
+    "ty>=1.1.0,<2",
 ]
 
 [tool.ruff.lint]
