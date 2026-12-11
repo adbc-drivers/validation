@@ -305,6 +305,35 @@ def test_variant_truncated_fixed_size_values_raise_value_error(encoded: bytes) -
         variant.parse_variant(b"\x01\x00\x00", encoded)
 
 
+@pytest.mark.parametrize(
+    "dtype", [pyarrow.float16(), pyarrow.float32(), pyarrow.float64()]
+)
+def test_compare_matching_nans(dtype: pyarrow.DataType) -> None:
+    nan = float("nan")
+    expected = pyarrow.chunked_array([[1, nan], [None, nan]], type=dtype)
+    actual = pyarrow.chunked_array([[1], [nan, None, nan]], type=dtype)
+    compare.compare_tables(pyarrow.table({"x": expected}), pyarrow.table({"x": actual}))
+
+
+@pytest.mark.parametrize(
+    "values,labels",
+    [
+        pytest.param([1, float("nan")], [0, 0], id="misplaced-nan"),
+        pytest.param([None, 1], [0, 0], id="nan-vs-null"),
+        pytest.param([0, 1], [0, 0], id="nan-vs-zero"),
+        pytest.param([float("nan"), 2], [0, 0], id="different-finite-value"),
+        pytest.param([float("nan"), 1], [0, 1], id="different-other-column"),
+    ],
+)
+def test_compare_nan_mismatches(values: list[float | None], labels: list[int]) -> None:
+    expected = pyarrow.table({"x": [float("nan"), 1], "label": [0, 0]})
+    actual = pyarrow.table(
+        {"x": pyarrow.array(values, type=pyarrow.float64()), "label": labels}
+    )
+    with pytest.raises(AssertionError, match="Tables do not match"):
+        compare.compare_tables(expected, actual)
+
+
 def test_dictionary_encodings() -> None:
     expected_array = pyarrow.DictionaryArray.from_arrays([0, None, 0], ["blue"])
     expected = pyarrow.table({"color": expected_array})

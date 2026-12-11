@@ -20,6 +20,7 @@ import typing
 
 import plpygis
 import pyarrow
+import pyarrow.compute as pc
 import whenever
 
 from . import query_metadata, utils, variant
@@ -373,6 +374,24 @@ def _decode_table(table: pyarrow.Table) -> pyarrow.Table:
     return table.cast(schema) if schema != table.schema else table
 
 
+def _columns_equal(
+    expected: pyarrow.ChunkedArray, actual: pyarrow.ChunkedArray
+) -> bool:
+    if expected.equals(actual):
+        return True
+    if not pyarrow.types.is_floating(expected.type):
+        return False
+
+    nan_mask = expected.is_nan()
+    if not nan_mask.equals(actual.is_nan()):
+        return False
+
+    null = pyarrow.scalar(None, type=expected.type)
+    expected_masked = pc.call_function("if_else", [nan_mask, null, expected])
+    actual_masked = pc.call_function("if_else", [nan_mask, null, actual])
+    return expected_masked.equals(actual_masked)
+
+
 def compare_tables(
     expected: pyarrow.Table,
     actual: pyarrow.Table,
@@ -390,21 +409,30 @@ def compare_tables(
         expected = sort_oblivious(expected, sort_keys)
         actual = sort_oblivious(actual, sort_keys)
 
-    if expected != actual:
-        expected_repr = repr(expected.schema).splitlines() + [
-            repr(line) for line in to_pylist(expected)
-        ]
-        actual_repr = repr(actual.schema).splitlines() + [
-            repr(line) for line in to_pylist(actual)
-        ]
-        diff = difflib.unified_diff(
-            expected_repr,
-            actual_repr,
-            fromfile="expected",
-            tofile="actual",
-            lineterm="",
-        )
-        raise AssertionError(f"Tables do not match! Diff:\n{'\n'.join(diff)}\n")
+    if expected.equals(actual):
+        # quick equality check
+        return
+    # handle NaN
+    if expected.num_rows == actual.num_rows and all(
+        _columns_equal(left, right)
+        for left, right in zip(expected.columns, actual.columns)
+    ):
+        return
+
+    expected_repr = repr(expected.schema).splitlines() + [
+        repr(line) for line in to_pylist(expected)
+    ]
+    actual_repr = repr(actual.schema).splitlines() + [
+        repr(line) for line in to_pylist(actual)
+    ]
+    diff = difflib.unified_diff(
+        expected_repr,
+        actual_repr,
+        fromfile="expected",
+        tofile="actual",
+        lineterm="",
+    )
+    raise AssertionError(f"Tables do not match! Diff:\n{'\n'.join(diff)}\n")
 
 
 def match_fields(
