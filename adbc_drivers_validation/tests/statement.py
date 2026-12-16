@@ -91,7 +91,9 @@ class TestStatement:
             cursor.adbc_statement.execute_update()
         return quoted_name
 
-    @pytest.mark.requires_features(["statement_execute_schema"])
+    @pytest.mark.requires_features(
+        ["statement_execute_schema", "statement_fixture_setup"]
+    )
     def test_execute_schema_noalias(
         self,
         driver: model.DriverQuirks,
@@ -127,7 +129,9 @@ class TestStatement:
             result = pyarrow.RecordBatchReader._import_from_c(handle.address).read_all()
         assert result[0].to_pylist() == [2, 3, 4, 5]
 
-    @pytest.mark.requires_features(["statement_bind", "statement_prepare"])
+    @pytest.mark.requires_features(
+        ["statement_bind", "statement_prepare", "statement_fixture_setup"]
+    )
     def test_parameter_null_typed(
         self,
         driver: model.DriverQuirks,
@@ -228,6 +232,7 @@ class TestStatement:
         conn.adbc_connection.set_options(**{"adbc.connection.autocommit": True})
         assert conn.adbc_connection.get_option("adbc.connection.autocommit") == "true"
 
+    @pytest.mark.requires_features(["statement_fixture_setup"])
     def test_rows_affected(
         self,
         driver: model.DriverQuirks,

@@ -144,6 +144,7 @@ class DriverFeatures(BaseModel):
     statement_bulk_ingest_schema: bool = Field(default=False)
     statement_bulk_ingest_temporary: bool = Field(default=False)
     statement_execute_schema: bool = Field(default=False)
+    statement_fixture_setup: bool = Field(default=True)
     statement_get_parameter_schema: bool = Field(default=False)
     statement_prepare: bool = Field(default=False)
     statement_rows_affected: bool = Field(default=False)
