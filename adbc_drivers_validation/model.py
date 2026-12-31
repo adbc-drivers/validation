@@ -136,9 +136,6 @@ class DriverFeatures(BaseModel):
     metadata_type_name: bool = Field(default=False)
     select_fixture_setup: bool = Field(default=True)
     statement_bind: bool = Field(default=False)
-    statement_bind_test_mode: typing.Literal["insert", "select"] = Field(
-        default="insert"
-    )
     statement_bulk_ingest: bool = Field(default=False)
     statement_bulk_ingest_catalog: bool = Field(default=False)
     statement_bulk_ingest_schema: bool = Field(default=False)
@@ -276,6 +273,12 @@ class DriverQuirks(abc.ABC):
             The index of the parameter, starting from 1.
         """
         return "?"
+
+    def bind_select_query(self, query: "Query") -> str:
+        """Select a single bound value, allowing dialect and type-specific SQL."""
+        return self.query_override(
+            "TestQuery.test_query_bind_select", f"SELECT {self.bind_parameter(1)}"
+        )
 
     def drop_table(
         self,

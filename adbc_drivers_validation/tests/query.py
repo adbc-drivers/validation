@@ -48,6 +48,13 @@ def generate_tests(
         return
 
     combinations = []
+    bind_cases = {
+        "test_query_bind_dictionary": bind_dictionary_queries,
+        "test_query_bind_stream": bind_stream_queries,
+        "test_query_bind_select": None,
+        "test_query_bind_select_dictionary": bind_dictionary_queries,
+        "test_query_bind_select_stream": bind_stream_queries,
+    }
 
     for quirks in all_quirks:
         driver_param = f"{quirks.name}:{quirks.short_version}"
@@ -80,21 +87,13 @@ def generate_tests(
             elif metafunc.definition.name == "test_query":
                 if not isinstance(query.query, model.SelectQuery):
                     continue
-            elif metafunc.definition.name in {
-                "test_query_bind_dictionary",
-                "test_query_bind_stream",
-            }:
+            elif metafunc.definition.name in bind_cases:
                 if not isinstance(query.query, model.SelectQuery):
                     continue
                 if query.query.bind_query(quirks) is None:
                     continue
-                bind_queries = (
-                    bind_dictionary_queries
-                    if metafunc.definition.name == "test_query_bind_dictionary"
-                    else bind_stream_queries
-                )
-                if query.name not in bind_queries:
-                    # There's no need to test every type with every bind variant
+                cases = bind_cases[metafunc.definition.name]
+                if cases is not None and query.name not in cases:
                     continue
 
             combinations.append(
@@ -111,28 +110,79 @@ def generate_tests(
     )
 
 
-def _uses_select_bind(driver: model.DriverQuirks, query: Query) -> bool:
-    return (
-        isinstance(query.query, model.SelectQuery)
-        and query.query.bind_query(driver) is not None
-        and driver.features.statement_bind_test_mode == "select"
+def _check_bound_result(
+    cursor: adbc_driver_manager.dbapi.Cursor,
+    expected: pyarrow.Table,
+) -> None:
+    handle, _ = cursor.adbc_statement.execute_query()
+    with pyarrow.RecordBatchReader._import_from_c(handle.address) as reader:
+        result = reader.read_all()
+    # Bare parameters may have generated names and widened types. Some drivers
+    # also infer a different type for a single NULL parameter.
+    result = result.rename_columns(expected.column_names)
+    compare.compare_tables(expected, result.cast(expected.schema))
+
+
+_stream_cases = pytest.mark.parametrize(
+    "batch_size,empty_batches",
+    [
+        pytest.param(None, False, id="single_batch"),
+        pytest.param(2, False, id="multiple_batches"),
+        pytest.param(2, True, id="multiple_batches_with_empty"),
+    ],
+)
+
+
+def _stream_batches(
+    data: pyarrow.Table, batch_size: int | None, empty_batches: bool
+) -> list[pyarrow.RecordBatch]:
+    assert data.num_rows > 1, "Stream bind tests require multiple parameter rows"
+    batches = data.to_batches(max_chunksize=batch_size)
+    if empty_batches:
+        empty = batches[0].slice(0, 0)
+        # Empty batches before, between, and after data must not end the stream.
+        batches = [empty] + [part for batch in batches for part in (batch, empty)]
+
+    return batches
+
+
+def _dictionary_encode(data: pyarrow.Table) -> pyarrow.Table:
+    return pyarrow.table(
+        [column.dictionary_encode() for column in data.combine_chunks().columns],
+        names=data.schema.names,
     )
 
 
-def _execute_bound_select(
-    cursor: adbc_driver_manager.dbapi.Cursor,
-    sql: str,
-    data: pyarrow.Table,
-) -> pyarrow.Table:
-    """Execute a parameterized SELECT once for each bound row."""
-    results = []
-    cursor.adbc_statement.set_sql_query(sql)
-    for batch in data.combine_chunks().to_batches(max_chunksize=1):
-        cursor.adbc_statement.bind(batch)
-        handle, _ = cursor.adbc_statement.execute_query()
-        with pyarrow.RecordBatchReader._import_from_c(handle.address) as reader:
-            results.append(reader.read_all())
-    return pyarrow.concat_tables(results)
+def _check_bind_select(
+    driver: model.DriverQuirks,
+    conn: adbc_driver_manager.dbapi.Connection,
+    query: Query,
+    *,
+    dictionary: bool = False,
+    stream: tuple[int | None, bool] | None = None,
+) -> None:
+    assert isinstance(query.query, model.SelectQuery)
+    data = query.query.bind_data()
+    sql = driver.bind_select_query(query)
+    with setup_connection(query, conn):
+        for name in data.column_names:
+            if name == "idx":  # Only used to order the INSERT round trip.
+                continue
+            expected = data.select([name]).combine_chunks()
+            with conn.cursor() as cursor, driver.setup_statement(query, cursor):
+                cursor.adbc_statement.set_sql_query(sql)
+                if stream is None:
+                    params = _dictionary_encode(expected) if dictionary else expected
+                    for i, batch in enumerate(params.to_batches(max_chunksize=1)):
+                        cursor.adbc_statement.bind(batch)
+                        _check_bound_result(cursor, expected.slice(i, 1))
+                else:
+                    batches = _stream_batches(expected, *stream)
+                    with pyarrow.RecordBatchReader.from_batches(
+                        expected.schema, batches
+                    ) as reader:
+                        cursor.adbc_statement.bind_stream(reader)
+                        _check_bound_result(cursor, expected)
 
 
 class TestQuery:
@@ -151,9 +201,7 @@ class TestQuery:
 
         def setup_query() -> None:
             with setup_connection(query, conn):
-                if driver.features.select_fixture_setup and not _uses_select_bind(
-                    driver, query
-                ):
+                if driver.features.select_fixture_setup:
                     _setup_query(driver, conn, query)
 
         utils.retry_adbc_operation(setup_query, driver.is_retryable)
@@ -181,26 +229,17 @@ class TestQuery:
 
         with setup_connection(query, conn):
             bind = subquery.bind_query(driver)
-            if bind and driver.features.statement_bind_test_mode == "select":
+            if bind:
+                # TODO: also test binding only empty inputs
+                data = subquery.bind_data().combine_chunks().to_batches()[0]
                 with conn.cursor() as cursor:
-                    with driver.setup_statement(query, cursor):
-                        result = _execute_bound_select(
-                            cursor,
-                            bind,
-                            subquery.bind_data(),
-                        )
-            else:
-                if bind:
-                    # TODO: also test binding only empty inputs
-                    data = subquery.bind_data().combine_chunks().to_batches()[0]
-                    with conn.cursor() as cursor:
-                        cursor.adbc_statement.set_sql_query(bind)
-                        cursor.adbc_statement.bind(data)
-                        cursor.adbc_statement.execute_update()
+                    cursor.adbc_statement.set_sql_query(bind)
+                    cursor.adbc_statement.bind(data)
+                    cursor.adbc_statement.execute_update()
 
-                with conn.cursor() as cursor:
-                    with driver.setup_statement(query, cursor):
-                        result = execute_query_without_prepare(cursor, sql)
+            with conn.cursor() as cursor:
+                with driver.setup_statement(query, cursor):
+                    result = execute_query_without_prepare(cursor, sql)
 
         compare.compare_tables(expected_result, result, query.metadata())
         utils.assert_field_type_name(driver, "query", query, result.schema)
@@ -223,48 +262,30 @@ class TestQuery:
         bind = subquery.bind_query(driver)
         assert bind is not None
 
-        plain = subquery.bind_data().combine_chunks()
-        encoded = pyarrow.table(
-            [column.dictionary_encode() for column in plain.columns],
-            names=plain.schema.names,
-        )
+        encoded = _dictionary_encode(subquery.bind_data())
 
         with setup_connection(query, conn):
-            if driver.features.statement_bind_test_mode == "select":
-                with conn.cursor() as cursor:
-                    with driver.setup_statement(query, cursor):
-                        result = _execute_bound_select(cursor, bind, encoded)
-            else:
-                # test_query has already bound the plain parameters into the table
-                # that query_setup created, so start over from a clean one.
-                if driver.features.select_fixture_setup:
-                    utils.retry_adbc_operation(
-                        lambda: _setup_query(driver, conn, query),
-                        driver.is_retryable,
-                    )
+            # test_query has already bound the plain parameters into the table
+            # that query_setup created, so start over from a clean one.
+            if driver.features.select_fixture_setup:
+                utils.retry_adbc_operation(
+                    lambda: _setup_query(driver, conn, query),
+                    driver.is_retryable,
+                )
 
-                with conn.cursor() as cursor:
-                    cursor.adbc_statement.set_sql_query(bind)
-                    cursor.adbc_statement.bind(encoded.to_batches()[0])
-                    cursor.adbc_statement.execute_update()
+            with conn.cursor() as cursor:
+                cursor.adbc_statement.set_sql_query(bind)
+                cursor.adbc_statement.bind(encoded.to_batches()[0])
+                cursor.adbc_statement.execute_update()
 
-                with conn.cursor() as cursor:
-                    with driver.setup_statement(query, cursor):
-                        with scoped_trace(f"query: {subquery.query()}"):
-                            result = execute_query_without_prepare(
-                                cursor, subquery.query()
-                            )
+            with conn.cursor() as cursor:
+                with driver.setup_statement(query, cursor):
+                    with scoped_trace(f"query: {subquery.query()}"):
+                        result = execute_query_without_prepare(cursor, subquery.query())
 
         compare.compare_tables(subquery.expected_result(), result, query.metadata())
 
-    @pytest.mark.parametrize(
-        "batch_size,empty_batches",
-        [
-            pytest.param(None, False, id="single_batch"),
-            pytest.param(2, False, id="multiple_batches"),
-            pytest.param(2, True, id="multiple_batches_with_empty"),
-        ],
-    )
+    @_stream_cases
     def test_query_bind_stream(
         self,
         driver: model.DriverQuirks,
@@ -280,42 +301,52 @@ class TestQuery:
         assert bind is not None
 
         data = subquery.bind_data().combine_chunks()
-        assert data.num_rows > 1, "Stream bind tests require multiple parameter rows"
-        batches = data.to_batches(max_chunksize=batch_size)
-        if empty_batches:
-            empty = batches[0].slice(0, 0)
-            # Empty batches before, between, and after data must not end the stream.
-            batches = [empty] + [part for batch in batches for part in (batch, empty)]
+        batches = _stream_batches(data, batch_size, empty_batches)
 
-        select_bind = _uses_select_bind(driver, query)
         with setup_connection(query, conn):
-            if not select_bind and driver.features.select_fixture_setup:
+            if driver.features.select_fixture_setup:
                 utils.retry_adbc_operation(
                     lambda: _setup_query(driver, conn, query), driver.is_retryable
                 )
 
             with pyarrow.RecordBatchReader.from_batches(data.schema, batches) as stream:
                 with conn.cursor() as cursor:
-                    if select_bind:
-                        with driver.setup_statement(query, cursor):
-                            cursor.adbc_statement.set_sql_query(bind)
-                            cursor.adbc_statement.bind_stream(stream)
-                            handle, _ = cursor.adbc_statement.execute_query()
-                            with pyarrow.RecordBatchReader._import_from_c(
-                                handle.address
-                            ) as reader:
-                                result = reader.read_all()
-                    else:
-                        cursor.adbc_statement.set_sql_query(bind)
-                        cursor.adbc_statement.bind_stream(stream)
-                        cursor.adbc_statement.execute_update()
+                    cursor.adbc_statement.set_sql_query(bind)
+                    cursor.adbc_statement.bind_stream(stream)
+                    cursor.adbc_statement.execute_update()
 
-            if not select_bind:
-                with conn.cursor() as cursor:
-                    with driver.setup_statement(query, cursor):
-                        result = execute_query_without_prepare(cursor, subquery.query())
+            with conn.cursor() as cursor:
+                with driver.setup_statement(query, cursor):
+                    result = execute_query_without_prepare(cursor, subquery.query())
 
         compare.compare_tables(subquery.expected_result(), result, query.metadata())
+
+    def test_query_bind_select(
+        self,
+        driver: model.DriverQuirks,
+        conn: adbc_driver_manager.dbapi.Connection,
+        query: Query,
+    ) -> None:
+        _check_bind_select(driver, conn, query)
+
+    def test_query_bind_select_dictionary(
+        self,
+        driver: model.DriverQuirks,
+        conn: adbc_driver_manager.dbapi.Connection,
+        query: Query,
+    ) -> None:
+        _check_bind_select(driver, conn, query, dictionary=True)
+
+    @_stream_cases
+    def test_query_bind_select_stream(
+        self,
+        driver: model.DriverQuirks,
+        conn: adbc_driver_manager.dbapi.Connection,
+        query: Query,
+        batch_size: int | None,
+        empty_batches: bool,
+    ) -> None:
+        _check_bind_select(driver, conn, query, stream=(batch_size, empty_batches))
 
     def test_execute_schema(
         self,
